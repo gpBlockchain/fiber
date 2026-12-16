@@ -19,9 +19,7 @@ use secp256k1::SECP256K1;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use std::borrow::Cow;
-#[cfg(test)]
-use std::collections::VecDeque;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{self, Display};
 #[cfg(test)]
 use std::num::NonZeroUsize;
@@ -1255,6 +1253,128 @@ pub enum FiberActorCommand {
         signed_tx: Transaction,
         reply: RpcReplyPort<Result<Hash256, String>>,
     },
+    SetFiberMessageIntercept(FiberMessageIntercept, RpcReplyPort<Result<(), String>>),
+    TakeCapturedFiberMessages(RpcReplyPort<Vec<CapturedInboundFiberMessage>>),
+    DeliverCapturedFiberMessages(
+        DeliverCapturedFiberMessagesCommand,
+        RpcReplyPort<Result<Vec<CapturedInboundFiberMessage>, String>>,
+    ),
+    TakeHeldOutboundFiberMessages(RpcReplyPort<Vec<FiberMessageWithTarget>>),
+    ReleaseHeldOutboundFiberMessages(
+        ReleaseHeldOutboundFiberMessagesCommand,
+        RpcReplyPort<Result<u64, String>>,
+    ),
+    SendRawChannelMessage(
+        SendRawChannelMessageCommand,
+        RpcReplyPort<Result<SendRawChannelMessageResult, String>>,
+    ),
+}
+
+/// Debug-only intercept used to drive a malicious or faulty peer from outside the node.
+#[derive(Debug, Clone, Default)]
+pub struct FiberMessageIntercept {
+    pub channel_id: Hash256,
+    pub suppress_outbound_revoke_and_ack: bool,
+    pub capture_inbound: bool,
+    pub inbound_capture_kinds: Vec<String>,
+    pub inbound_drop_kinds: Vec<String>,
+    pub outbound_drop_kinds: Vec<String>,
+    pub outbound_hold_kinds: Vec<String>,
+}
+
+impl FiberMessageIntercept {
+    fn kind_matches(patterns: &[String], kind: &str) -> bool {
+        patterns.iter().any(|pattern| kind_name_eq(pattern, kind))
+    }
+
+    fn should_drop_inbound(&self, kind: &str) -> bool {
+        Self::kind_matches(&self.inbound_drop_kinds, kind)
+    }
+
+    fn should_capture_inbound(&self, kind: &str) -> bool {
+        if Self::kind_matches(&self.inbound_capture_kinds, kind) {
+            return true;
+        }
+        self.capture_inbound && self.inbound_capture_kinds.is_empty()
+    }
+
+    fn should_drop_outbound(&self, kind: &str) -> bool {
+        (self.suppress_outbound_revoke_and_ack
+            && (kind_name_eq(kind, "RevokeAndAck") || kind_name_eq(kind, "RevokeAndAckV2")))
+            || Self::kind_matches(&self.outbound_drop_kinds, kind)
+    }
+
+    fn should_hold_outbound(&self, kind: &str) -> bool {
+        Self::kind_matches(&self.outbound_hold_kinds, kind)
+    }
+}
+
+fn kind_name_eq(left: &str, right: &str) -> bool {
+    fn normalize(value: &str) -> String {
+        value
+            .chars()
+            .filter(|ch| *ch != '_' && *ch != '-')
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    normalize(left) == normalize(right)
+}
+
+fn fiber_channel_kind(message: &FiberChannelMessage) -> String {
+    message.to_string()
+}
+
+fn fiber_message_kind(message: &FiberMessage) -> String {
+    match message {
+        FiberMessage::Init(_) => "Init".to_string(),
+        FiberMessage::ChannelInitializationV2(_) => "OpenChannelV2".to_string(),
+        FiberMessage::ChannelNormalOperation(msg) => fiber_channel_kind(msg),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedInboundFiberMessage {
+    pub peer: Pubkey,
+    pub message: FiberMessage,
+}
+
+#[derive(Debug, Clone)]
+pub enum RawChannelMessageKind {
+    TxUpdate,
+    TxAbort,
+    AddTlc,
+    RemoveTlc,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SendRawChannelMessageResult {
+    pub funding_tx_partial_signature: Option<musig2::PartialSignature>,
+    pub next_commitment_nonce: Option<musig2::PubNonce>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SendRawChannelMessageCommand {
+    pub channel_id: Hash256,
+    pub kind: RawChannelMessageKind,
+    pub tx: Option<Transaction>,
+    pub abort_message: Option<Vec<u8>>,
+    pub amount: Option<u128>,
+    pub payment_hash: Option<Hash256>,
+    pub expiry: Option<u64>,
+    pub tlc_id: Option<u64>,
+    pub remove_fail_error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeliverCapturedFiberMessagesCommand {
+    pub count: Option<u64>,
+    pub kinds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseHeldOutboundFiberMessagesCommand {
+    pub count: Option<u64>,
+    pub kinds: Vec<String>,
 }
 
 pub fn sign_network_message(private_key: &Privkey, message: [u8; 32]) -> EcdsaSignature {
@@ -1947,6 +2067,9 @@ where
             delivery_port: None,
             #[cfg(not(target_arch = "wasm32"))]
             deferred_hosted_trampoline_settlements: Default::default(),
+            fiber_message_intercepts: HashMap::new(),
+            captured_inbound_fiber_messages: VecDeque::new(),
+            held_outbound_fiber_messages: VecDeque::new(),
             #[cfg(test)]
             test_state: Default::default(),
         }
@@ -2158,6 +2281,23 @@ where
                     .into());
                 }
                 let temp_channel_id = open_channel.channel_id;
+                if let Some(intercept) = state.fiber_intercept_for(temp_channel_id).cloned() {
+                    if intercept.should_drop_inbound("OpenChannelV2") {
+                        debug!(
+                            "dropping inbound OpenChannelV2 for channel {temp_channel_id:?} (fiber message intercept)"
+                        );
+                        return Ok(FiberMessageDisposition::Processed);
+                    }
+                    if intercept.should_capture_inbound("OpenChannelV2") {
+                        state.captured_inbound_fiber_messages.push_back(
+                            CapturedInboundFiberMessage {
+                                peer: peer_pubkey,
+                                message: FiberMessage::ChannelInitializationV2(open_channel),
+                            },
+                        );
+                        return Ok(FiberMessageDisposition::Processed);
+                    }
+                }
                 let peer_pubkey_for_logging = peer_pubkey;
                 match state
                     .on_open_channel_msg(peer_pubkey, open_channel.clone())
@@ -2256,6 +2396,24 @@ where
                     );
                     return Ok(FiberMessageDisposition::UnknownChannel);
                 }
+                if let Some(intercept) = state.fiber_intercept_for(channel_id).cloned() {
+                    let kind = fiber_channel_kind(&msg);
+                    if intercept.should_drop_inbound(&kind) {
+                        debug!(
+                            "dropping inbound {kind} for channel {channel_id:?} (fiber message intercept)"
+                        );
+                        return Ok(FiberMessageDisposition::Processed);
+                    }
+                    if intercept.should_capture_inbound(&kind) {
+                        state.captured_inbound_fiber_messages.push_back(
+                            CapturedInboundFiberMessage {
+                                peer: peer_pubkey,
+                                message: FiberMessage::ChannelNormalOperation(msg),
+                            },
+                        );
+                        return Ok(FiberMessageDisposition::Processed);
+                    }
+                }
                 state
                     .send_message_to_channel_actor(
                         channel_id,
@@ -2338,6 +2496,7 @@ where
                     debug!("Channel accepted: {:?} -> {:?}", old, new);
                     state.channels.insert(new, channel);
                     state.peer_channel_index.replace_channel(pubkey, old, new);
+                    state.remap_fiber_intercept(old, new);
 
                     state.move_channel_open_record_to_final_id(&old, new);
 
@@ -2940,6 +3099,7 @@ where
             }
         }
 
+        state.remap_fiber_intercept(old_channel_id, new_channel_id);
         state.move_channel_open_record_to_final_id(&old_channel_id, new_channel_id);
 
         // Move the pending reply to the final channel id. The actual RPC response is
@@ -3398,7 +3558,13 @@ where
         match command {
             command @ (FiberActorCommand::SendFiberMessage(..)
             | FiberActorCommand::ActivateInProcessPeer(..)
-            | FiberActorCommand::DisconnectPeerForChannelOverflow(..)) => Box::pin(
+            | FiberActorCommand::DisconnectPeerForChannelOverflow(..)
+            | FiberActorCommand::SetFiberMessageIntercept(..)
+            | FiberActorCommand::TakeCapturedFiberMessages(..)
+            | FiberActorCommand::DeliverCapturedFiberMessages(..)
+            | FiberActorCommand::TakeHeldOutboundFiberMessages(..)
+            | FiberActorCommand::ReleaseHeldOutboundFiberMessages(..)
+            | FiberActorCommand::SendRawChannelMessage(..)) => Box::pin(
                 Self::handle_network_peer_and_message_command(state, command),
             ),
             #[cfg(test)]
@@ -3461,6 +3627,35 @@ where
                 if tests::hold_fiber_message(state, &message_with_target) {
                     return Ok(());
                 }
+                let intercept_key = match &message_with_target.message {
+                    FiberMessage::ChannelNormalOperation(channel_message) => Some((
+                        channel_message.get_channel_id(),
+                        fiber_channel_kind(channel_message),
+                    )),
+                    FiberMessage::ChannelInitializationV2(open_channel) => {
+                        Some((open_channel.channel_id, "OpenChannelV2".to_string()))
+                    }
+                    FiberMessage::Init(_) => None,
+                };
+                if let Some((channel_id, kind)) = intercept_key {
+                    if let Some(intercept) = state.fiber_intercept_for(channel_id).cloned() {
+                        if intercept.should_drop_outbound(&kind) {
+                            debug!(
+                                "dropping outbound {kind} for channel {channel_id:?} (fiber message intercept)"
+                            );
+                            return Ok(());
+                        }
+                        if intercept.should_hold_outbound(&kind) {
+                            debug!(
+                                "holding outbound {kind} for channel {channel_id:?} (fiber message intercept)"
+                            );
+                            state
+                                .held_outbound_fiber_messages
+                                .push_back(message_with_target);
+                            return Ok(());
+                        }
+                    }
+                }
                 let FiberMessageWithTarget { target, message } = message_with_target;
                 Box::pin(state.send_fiber_message(&target, message)).await?;
             }
@@ -3505,6 +3700,41 @@ where
                 if let Some(peer) = state.p2p_peers.get(&pubkey) {
                     Box::pin(peer.control.disconnect(peer.session_id)).await?;
                 }
+            }
+            FiberActorCommand::SetFiberMessageIntercept(intercept, reply) => {
+                let channel_id = intercept.channel_id;
+                let empty = intercept.inbound_capture_kinds.is_empty()
+                    && intercept.inbound_drop_kinds.is_empty()
+                    && intercept.outbound_drop_kinds.is_empty()
+                    && intercept.outbound_hold_kinds.is_empty()
+                    && !intercept.capture_inbound
+                    && !intercept.suppress_outbound_revoke_and_ack;
+                if empty {
+                    state.fiber_message_intercepts.remove(&channel_id);
+                } else {
+                    state.fiber_message_intercepts.insert(channel_id, intercept);
+                }
+                let _ = reply.send(Ok(()));
+            }
+            FiberActorCommand::TakeCapturedFiberMessages(reply) => {
+                let messages = state.captured_inbound_fiber_messages.drain(..).collect();
+                let _ = reply.send(messages);
+            }
+            FiberActorCommand::DeliverCapturedFiberMessages(command, reply) => {
+                let result = Box::pin(state.deliver_captured_fiber_messages(command)).await;
+                let _ = reply.send(result);
+            }
+            FiberActorCommand::TakeHeldOutboundFiberMessages(reply) => {
+                let messages = state.held_outbound_fiber_messages.drain(..).collect();
+                let _ = reply.send(messages);
+            }
+            FiberActorCommand::ReleaseHeldOutboundFiberMessages(command, reply) => {
+                let result = Box::pin(state.release_held_outbound_fiber_messages(command)).await;
+                let _ = reply.send(result);
+            }
+            FiberActorCommand::SendRawChannelMessage(command, reply) => {
+                let result = Box::pin(state.send_raw_channel_message(command)).await;
+                let _ = reply.send(result);
             }
             _ => unreachable!("unexpected network peer/message command"),
         }
@@ -7596,6 +7826,9 @@ pub struct FiberActorState<S, C> {
     // Scoped hosted trampoline settlements observed before SetDeliveryPort arrived.
     #[cfg(not(target_arch = "wasm32"))]
     deferred_hosted_trampoline_settlements: HashSet<PaymentSessionKey>,
+    fiber_message_intercepts: HashMap<Hash256, FiberMessageIntercept>,
+    captured_inbound_fiber_messages: VecDeque<CapturedInboundFiberMessage>,
+    held_outbound_fiber_messages: VecDeque<FiberMessageWithTarget>,
     #[cfg(test)]
     test_state: tests::TestState,
 }
@@ -8180,6 +8413,173 @@ where
         + 'static,
     C: CkbChainClient + Clone + Send + Sync + 'static,
 {
+    fn fiber_intercept_for(&self, channel_id: Hash256) -> Option<&FiberMessageIntercept> {
+        self.fiber_message_intercepts
+            .get(&channel_id)
+            .or_else(|| self.fiber_message_intercepts.get(&Hash256::default()))
+    }
+
+    fn remap_fiber_intercept(&mut self, old: Hash256, new: Hash256) {
+        if old == Hash256::default() {
+            return;
+        }
+        if let Some(mut intercept) = self.fiber_message_intercepts.remove(&old) {
+            intercept.channel_id = new;
+            self.fiber_message_intercepts.insert(new, intercept);
+        }
+    }
+
+    async fn send_raw_channel_message(
+        &self,
+        command: SendRawChannelMessageCommand,
+    ) -> Result<SendRawChannelMessageResult, String> {
+        let peer = self
+            .peer_channel_index
+            .get_peer_by_channel_id(&command.channel_id)
+            .or_else(|| {
+                self.store
+                    .get_channel_actor_state(&command.channel_id)
+                    .map(|channel| channel.get_remote_pubkey())
+            })
+            .ok_or_else(|| format!("channel {:?} not found", command.channel_id))?;
+
+        let message = match command.kind {
+            RawChannelMessageKind::TxUpdate => {
+                let tx = command
+                    .tx
+                    .ok_or_else(|| "tx is required for TxUpdate".to_string())?;
+                FiberMessage::tx_update(crate::fiber::types::TxUpdate {
+                    channel_id: command.channel_id,
+                    tx,
+                })
+            }
+            RawChannelMessageKind::TxAbort => FiberMessage::tx_abort(TxAbort {
+                channel_id: command.channel_id,
+                message: command
+                    .abort_message
+                    .unwrap_or_else(|| b"p2p-test".to_vec()),
+            }),
+            RawChannelMessageKind::AddTlc => {
+                use crate::fiber::types::AddTlc;
+                use fiber_types::HashAlgorithm;
+
+                let channel = self
+                    .store
+                    .get_channel_actor_state(&command.channel_id)
+                    .ok_or_else(|| format!("channel {:?} not found", command.channel_id))?;
+                let tlc_id = command
+                    .tlc_id
+                    .unwrap_or_else(|| channel.get_next_offering_tlc_id().into());
+                let expiry = command
+                    .expiry
+                    .unwrap_or_else(|| now_timestamp_as_millis_u64().saturating_add(86_400_000));
+                FiberMessage::add_tlc(AddTlc {
+                    channel_id: command.channel_id,
+                    tlc_id,
+                    amount: command.amount.unwrap_or(1),
+                    payment_hash: command.payment_hash.unwrap_or_default(),
+                    expiry,
+                    hash_algorithm: HashAlgorithm::default(),
+                    onion_packet: None,
+                })
+            }
+            RawChannelMessageKind::RemoveTlc => {
+                use crate::fiber::types::RemoveTlc;
+                use fiber_types::{TlcErr, TlcErrPacket, TlcErrorCode, NO_SHARED_SECRET};
+
+                let tlc_id = command
+                    .tlc_id
+                    .ok_or_else(|| "tlc_id is required for RemoveTlc".to_string())?;
+                let error_code = command
+                    .remove_fail_error_code
+                    .as_deref()
+                    .unwrap_or("TemporaryChannelFailure");
+                let err = TlcErrorCode::from_str(error_code)
+                    .map_err(|_| format!("invalid remove_fail_error_code: {error_code}"))?;
+                FiberMessage::remove_tlc(RemoveTlc {
+                    channel_id: command.channel_id,
+                    tlc_id,
+                    reason: fiber_types::RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                        TlcErr::new(err),
+                        &NO_SHARED_SECRET,
+                    )),
+                })
+            }
+        };
+
+        self.send_fiber_message(&peer, message)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(SendRawChannelMessageResult::default())
+    }
+
+    async fn deliver_captured_fiber_messages(
+        &mut self,
+        command: DeliverCapturedFiberMessagesCommand,
+    ) -> Result<Vec<CapturedInboundFiberMessage>, String> {
+        let mut leftover = VecDeque::new();
+        let mut to_deliver = Vec::new();
+        let limit = command.count.unwrap_or(u64::MAX);
+        while let Some(captured) = self.captured_inbound_fiber_messages.pop_front() {
+            let kind = fiber_message_kind(&captured.message);
+            let kind_ok = command.kinds.is_empty()
+                || FiberMessageIntercept::kind_matches(&command.kinds, &kind);
+            if kind_ok && (to_deliver.len() as u64) < limit {
+                to_deliver.push(captured);
+            } else {
+                leftover.push_back(captured);
+            }
+        }
+        self.captured_inbound_fiber_messages = leftover;
+        let delivered = to_deliver.clone();
+        for captured in to_deliver {
+            match captured.message {
+                FiberMessage::ChannelNormalOperation(msg) => {
+                    let channel_id = msg.get_channel_id();
+                    self.send_message_to_channel_actor(
+                        channel_id,
+                        Some(captured.peer),
+                        ChannelActorMessage::PeerMessage(msg),
+                    )
+                    .await;
+                }
+                FiberMessage::ChannelInitializationV2(open_channel) => {
+                    self.on_open_channel_msg(captured.peer, open_channel)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                }
+                FiberMessage::Init(_) => {}
+            }
+        }
+        Ok(delivered)
+    }
+
+    async fn release_held_outbound_fiber_messages(
+        &mut self,
+        command: ReleaseHeldOutboundFiberMessagesCommand,
+    ) -> Result<u64, String> {
+        let mut leftover = VecDeque::new();
+        let mut to_send = Vec::new();
+        let limit = command.count.unwrap_or(u64::MAX);
+        while let Some(held) = self.held_outbound_fiber_messages.pop_front() {
+            let kind = fiber_message_kind(&held.message);
+            let kind_ok = command.kinds.is_empty()
+                || FiberMessageIntercept::kind_matches(&command.kinds, &kind);
+            if kind_ok && (to_send.len() as u64) < limit {
+                to_send.push(held);
+            } else {
+                leftover.push_back(held);
+            }
+        }
+        self.held_outbound_fiber_messages = leftover;
+        let released = to_send.len() as u64;
+        for held in to_send {
+            self.send_fiber_message(&held.target, held.message)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(released)
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn hosted_tenant_activity(&self) -> HostedTenantActivity {
         let all_channels = self.store.get_all_channel_states();
@@ -8957,6 +9357,7 @@ where
         .0;
         let new_id = rx.await.expect("msg received");
         self.on_channel_created(new_id, remote_pubkey, channel.clone());
+        self.remap_fiber_intercept(temp_channel_id, new_id);
 
         self.move_channel_open_record_to_final_id(&temp_channel_id, new_id);
 

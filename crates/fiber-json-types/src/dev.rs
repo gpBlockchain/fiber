@@ -113,3 +113,194 @@ pub struct SignExternalFundingTxResult {
     /// The signed funding transaction that can be submitted via `submit_signed_funding_tx`.
     pub signed_funding_tx: ckb_jsonrpc_types::Transaction,
 }
+
+/// Parameters for intercepting Fiber channel messages on this node.
+///
+/// Debug-only. Used to drive a malicious or faulty peer from outside the node.
+/// Kind names match `FiberChannelMessage` (`TxUpdate`, `TxCompleteV2`, `TxAbort`,
+/// `CommitmentSignedV2`, `RevokeAndAckV2`, `AddTlc`, ...). Snake case is also accepted.
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+pub struct SetFiberMessageInterceptParams {
+    /// The channel whose messages should be intercepted (all-zero matches any channel)
+    pub channel_id: Hash256,
+    /// If true, outbound `RevokeAndAckV2` messages for this channel are dropped.
+    /// Prefer `outbound_drop_kinds`.
+    #[serde(default)]
+    pub suppress_outbound_revoke_and_ack: bool,
+    /// If true and `inbound_capture_kinds` is empty, every inbound channel
+    /// message is queued and not delivered to the honest channel actor.
+    #[serde(default)]
+    pub capture_inbound: bool,
+    /// Inbound kinds to queue for `take_captured_fiber_messages` / `deliver_captured_fiber_messages`.
+    /// When non-empty, only these kinds are captured (`capture_inbound` is ignored).
+    #[serde(default)]
+    pub inbound_capture_kinds: Vec<String>,
+    /// Inbound kinds to drop silently (not queued, not delivered).
+    #[serde(default)]
+    pub inbound_drop_kinds: Vec<String>,
+    /// Outbound kinds to drop before they hit the wire.
+    #[serde(default)]
+    pub outbound_drop_kinds: Vec<String>,
+    /// Outbound kinds to hold for `release_held_outbound_fiber_messages` / `take_held_outbound_fiber_messages`.
+    #[serde(default)]
+    pub outbound_hold_kinds: Vec<String>,
+}
+
+/// Parameters for delivering previously captured inbound messages to the channel actor.
+#[serde_as]
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+pub struct DeliverCapturedFiberMessagesParams {
+    /// Max number of matching messages to deliver. Omit to deliver all matching.
+    #[serde_as(as = "Option<U64Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub count: Option<u64>,
+    /// If set, only these kinds are delivered (FIFO among matches).
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
+/// Result of delivering captured inbound messages.
+#[serde_as]
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema)]
+pub struct DeliverCapturedFiberMessagesResult {
+    /// How many messages were delivered
+    #[serde_as(as = "U64Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub delivered: u64,
+    /// Payloads of the messages that were delivered to the local channel actor (FIFO)
+    #[serde(default)]
+    pub messages: Vec<CapturedFiberMessage>,
+}
+
+/// Parameters for releasing held outbound messages to the wire.
+#[serde_as]
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+pub struct ReleaseHeldOutboundFiberMessagesParams {
+    /// Max number of matching messages to send. Omit to send all matching.
+    #[serde_as(as = "Option<U64Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub count: Option<u64>,
+    /// If set, only these kinds are released (FIFO among matches).
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
+/// Result of releasing held outbound messages.
+#[serde_as]
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema)]
+pub struct ReleaseHeldOutboundFiberMessagesResult {
+    /// How many messages were sent
+    #[serde_as(as = "U64Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub released: u64,
+}
+
+/// One Fiber channel message captured or held by the intercept.
+#[serde_as]
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema)]
+pub struct CapturedFiberMessage {
+    /// Peer that sent or receives the message (identity pubkey, hex without 0x prefix)
+    pub peer_pubkey: crate::serde_utils::Pubkey,
+    /// Channel this message belongs to, if it is a channel message
+    pub channel_id: Option<Hash256>,
+    /// Fiber channel message kind, e.g. `TxUpdate`, `TxCompleteV2`, `TxAbort`, `CommitmentSignedV2`
+    pub kind: String,
+    /// Molecule-encoded Fiber message, `0x`-prefixed hex
+    #[schemars(schema_with = "schema_as_hex_bytes")]
+    pub payload: String,
+    /// Decoded CKB transaction from `TxUpdate`, if any
+    pub tx: Option<ckb_jsonrpc_types::Transaction>,
+    /// Decoded UTF-8 abort message from `TxAbort`, if any
+    pub abort_message: Option<String>,
+    /// Partial signature from `CommitmentSignedV2.funding_tx_partial_signature`, if any
+    #[schemars(schema_with = "schema_as_hex_bytes_optional")]
+    pub funding_tx_partial_signature: Option<String>,
+    /// Partial signature from `ClosingSignedV2.partial_signature`, if any
+    #[schemars(schema_with = "schema_as_hex_bytes_optional")]
+    pub closing_partial_signature: Option<String>,
+    /// `funding_nonce` from `CommitmentSignedV2`, if any
+    #[schemars(schema_with = "schema_as_hex_bytes_optional")]
+    pub next_commitment_nonce: Option<String>,
+    /// Close script from `ShutdownV2`, if any
+    pub close_script: Option<ckb_jsonrpc_types::Script>,
+    /// Fee rate from `ShutdownV2`, if any
+    #[serde_as(as = "Option<U64Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub fee_rate: Option<u64>,
+    /// `AddTlc.tlc_id` or `RemoveTlc.tlc_id`, if any
+    #[serde_as(as = "Option<U64Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub tlc_id: Option<u64>,
+    /// `AddTlc.payment_hash`, if any
+    pub payment_hash: Option<Hash256>,
+    /// `ReestablishChannelV2.next_commitment_number`, if any
+    #[serde_as(as = "Option<U64Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub local_commitment_number: Option<u64>,
+    /// `ReestablishChannelV2.next_ack_number`, if any
+    #[serde_as(as = "Option<U64Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub remote_commitment_number: Option<u64>,
+}
+
+/// Result of taking captured inbound or held outbound Fiber messages.
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema)]
+pub struct TakeCapturedFiberMessagesResult {
+    /// Messages captured or held since the previous take (FIFO). The intercept stays active.
+    pub messages: Vec<CapturedFiberMessage>,
+}
+
+/// Kind of raw channel message to send, bypassing the honest channel actor and outbound intercepts.
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RawChannelMessageKind {
+    /// Send a `TxUpdate` with an arbitrary CKB transaction payload
+    TxUpdate,
+    /// Send a `TxAbort`
+    TxAbort,
+    /// Send an `AddTlc` without running the honest add/commit path
+    AddTlc,
+    /// Send a `RemoveTlc` (fail) without running the honest remove/commit path
+    RemoveTlc,
+}
+
+/// Parameters for sending a raw Fiber channel message bypassing the honest channel actor.
+#[serde_as]
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+pub struct SendRawChannelMessageParams {
+    /// The channel to send on
+    pub channel_id: Hash256,
+    /// Which wire message to send
+    pub kind: RawChannelMessageKind,
+    /// Transaction payload for `TxUpdate` (required when `kind` is `tx_update`)
+    pub tx: Option<ckb_jsonrpc_types::Transaction>,
+    /// Abort reason bytes for `TxAbort`, as `0x`-prefixed hex or utf8 text. Defaults to `p2p-test`.
+    pub abort_message: Option<String>,
+    /// TLC amount for `AddTlc`. Defaults to 1 shannon.
+    #[serde_as(as = "Option<U128Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub amount: Option<u128>,
+    /// Payment hash for `AddTlc`. Defaults to 32 zero bytes.
+    pub payment_hash: Option<Hash256>,
+    /// Expiry (unix ms) for `AddTlc`. Defaults to now + 24h.
+    #[serde_as(as = "Option<U64Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub expiry: Option<u64>,
+    /// TLC id for `AddTlc` / `RemoveTlc`. Defaults to this node's next offered id for `AddTlc`.
+    #[serde_as(as = "Option<U64Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub tlc_id: Option<u64>,
+    /// Error code name for `RemoveTlc` fail, e.g. `TemporaryChannelFailure`. Defaults to that.
+    pub remove_fail_error_code: Option<String>,
+}
+
+/// Result of sending a raw Fiber channel message.
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema)]
+pub struct SendRawChannelMessageResult {
+    /// Partial signature included in a sent commitment message, if any
+    #[schemars(schema_with = "schema_as_hex_bytes_optional")]
+    pub funding_tx_partial_signature: Option<String>,
+    /// Next commitment nonce included in a sent commitment message, if any
+    #[schemars(schema_with = "schema_as_hex_bytes_optional")]
+    pub next_commitment_nonce: Option<String>,
+}

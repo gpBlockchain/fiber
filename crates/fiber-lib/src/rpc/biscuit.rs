@@ -129,6 +129,21 @@ fn build_rules() -> HashMap<&'static str, AuthRule> {
     b.rule("check_channel_shutdown", r#"allow if write("dev");"#);
     b.rule("sign_external_funding_tx", r#"allow if write("dev");"#);
     b.rule("submit_commitment_transaction", r#"allow if write("dev");"#);
+    b.rule("set_fiber_message_intercept", r#"allow if write("dev");"#);
+    b.rule("take_captured_fiber_messages", r#"allow if write("dev");"#);
+    b.rule(
+        "deliver_captured_fiber_messages",
+        r#"allow if write("dev");"#,
+    );
+    b.rule(
+        "take_held_outbound_fiber_messages",
+        r#"allow if write("dev");"#,
+    );
+    b.rule(
+        "release_held_outbound_fiber_messages",
+        r#"allow if write("dev");"#,
+    );
+    b.rule("send_raw_channel_message", r#"allow if write("dev");"#);
     // prof
     b.rule("pprof", r#"allow if write("pprof");"#);
     // graph

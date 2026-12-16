@@ -483,6 +483,12 @@ fn test_biscuit_auth_dev_methods_require_write_dev() {
         "check_channel_shutdown",
         "sign_external_funding_tx",
         "submit_commitment_transaction",
+        "set_fiber_message_intercept",
+        "take_captured_fiber_messages",
+        "deliver_captured_fiber_messages",
+        "take_held_outbound_fiber_messages",
+        "release_held_outbound_fiber_messages",
+        "send_raw_channel_message",
     ];
 
     for method in dev_methods {

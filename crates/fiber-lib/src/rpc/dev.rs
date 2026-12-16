@@ -2,6 +2,12 @@
 // use crate::watchtower::WatchtowerStore;
 use crate::fiber::{
     channel::{ChannelCommand, ChannelCommandWithId, RemoveTlcCommand},
+    network::{
+        CapturedInboundFiberMessage, DeliverCapturedFiberMessagesCommand, FiberMessageIntercept,
+        RawChannelMessageKind, ReleaseHeldOutboundFiberMessagesCommand,
+        SendRawChannelMessageCommand,
+    },
+    types::{FiberChannelMessage, FiberMessage},
     FiberActorCommand, FiberActorMessage, FiberActorRef, NetworkActorMessage,
 };
 use crate::rpc::utils::rpc_error;
@@ -18,6 +24,7 @@ use jsonrpsee::proc_macros::rpc;
 use jsonrpsee::types::ErrorObjectOwned;
 #[cfg(not(target_arch = "wasm32"))]
 use jsonrpsee::Extensions;
+use musig2::BinaryEncoding;
 
 use ractor::call;
 use std::str::FromStr;
@@ -32,9 +39,13 @@ use crate::{
 };
 
 pub use fiber_json_types::{
-    AddTlcParams, AddTlcResult, CheckChannelShutdownParams, CommitmentSignedParams,
-    RemoveTlcParams, RemoveTlcReason, SignExternalFundingTxParams, SignExternalFundingTxResult,
+    AddTlcParams, AddTlcResult, CapturedFiberMessage, CheckChannelShutdownParams,
+    CommitmentSignedParams, DeliverCapturedFiberMessagesParams, DeliverCapturedFiberMessagesResult,
+    ReleaseHeldOutboundFiberMessagesParams, ReleaseHeldOutboundFiberMessagesResult,
+    RemoveTlcParams, RemoveTlcReason, SendRawChannelMessageParams, SendRawChannelMessageResult,
+    SetFiberMessageInterceptParams, SignExternalFundingTxParams, SignExternalFundingTxResult,
     SubmitCommitmentTransactionParams, SubmitCommitmentTransactionResult,
+    TakeCapturedFiberMessagesResult,
 };
 
 /// RPC module for development purposes, this module is not intended to be used in production.
@@ -84,6 +95,48 @@ trait DevRpc {
         &self,
         params: SignExternalFundingTxParams,
     ) -> Result<SignExternalFundingTxResult, ErrorObjectOwned>;
+
+    /// Intercept Fiber channel messages on this node so a test client can act as a
+    /// malicious or faulty peer.
+    #[method(name = "set_fiber_message_intercept")]
+    async fn set_fiber_message_intercept(
+        &self,
+        params: SetFiberMessageInterceptParams,
+    ) -> Result<(), ErrorObjectOwned>;
+
+    /// Drain inbound Fiber messages captured by `set_fiber_message_intercept`.
+    #[method(name = "take_captured_fiber_messages")]
+    async fn take_captured_fiber_messages(
+        &self,
+    ) -> Result<TakeCapturedFiberMessagesResult, ErrorObjectOwned>;
+
+    /// Deliver previously captured inbound messages to the local channel actor and
+    /// return the delivered message payloads.
+    #[method(name = "deliver_captured_fiber_messages")]
+    async fn deliver_captured_fiber_messages(
+        &self,
+        params: DeliverCapturedFiberMessagesParams,
+    ) -> Result<DeliverCapturedFiberMessagesResult, ErrorObjectOwned>;
+
+    /// Drain outbound messages held by `outbound_hold_kinds` without sending them.
+    #[method(name = "take_held_outbound_fiber_messages")]
+    async fn take_held_outbound_fiber_messages(
+        &self,
+    ) -> Result<TakeCapturedFiberMessagesResult, ErrorObjectOwned>;
+
+    /// Send previously held outbound messages to the peer.
+    #[method(name = "release_held_outbound_fiber_messages")]
+    async fn release_held_outbound_fiber_messages(
+        &self,
+        params: ReleaseHeldOutboundFiberMessagesParams,
+    ) -> Result<ReleaseHeldOutboundFiberMessagesResult, ErrorObjectOwned>;
+
+    /// Send a raw channel message bypassing the honest channel actor and outbound intercepts.
+    #[method(name = "send_raw_channel_message")]
+    async fn send_raw_channel_message(
+        &self,
+        params: SendRawChannelMessageParams,
+    ) -> Result<SendRawChannelMessageResult, ErrorObjectOwned>;
 }
 
 /// Development-only RPC module.
@@ -167,6 +220,46 @@ impl DevRpcServer for DevRpcServerImpl {
         params: SignExternalFundingTxParams,
     ) -> Result<SignExternalFundingTxResult, ErrorObjectOwned> {
         self.sign_external_funding_tx(params).await
+    }
+
+    async fn set_fiber_message_intercept(
+        &self,
+        params: SetFiberMessageInterceptParams,
+    ) -> Result<(), ErrorObjectOwned> {
+        self.set_fiber_message_intercept(params).await
+    }
+
+    async fn take_captured_fiber_messages(
+        &self,
+    ) -> Result<TakeCapturedFiberMessagesResult, ErrorObjectOwned> {
+        self.take_captured_fiber_messages().await
+    }
+
+    async fn deliver_captured_fiber_messages(
+        &self,
+        params: DeliverCapturedFiberMessagesParams,
+    ) -> Result<DeliverCapturedFiberMessagesResult, ErrorObjectOwned> {
+        self.deliver_captured_fiber_messages(params).await
+    }
+
+    async fn take_held_outbound_fiber_messages(
+        &self,
+    ) -> Result<TakeCapturedFiberMessagesResult, ErrorObjectOwned> {
+        self.take_held_outbound_fiber_messages().await
+    }
+
+    async fn release_held_outbound_fiber_messages(
+        &self,
+        params: ReleaseHeldOutboundFiberMessagesParams,
+    ) -> Result<ReleaseHeldOutboundFiberMessagesResult, ErrorObjectOwned> {
+        self.release_held_outbound_fiber_messages(params).await
+    }
+
+    async fn send_raw_channel_message(
+        &self,
+        params: SendRawChannelMessageParams,
+    ) -> Result<SendRawChannelMessageResult, ErrorObjectOwned> {
+        self.send_raw_channel_message(params).await
     }
 }
 impl DevRpcServerImpl {
@@ -475,5 +568,257 @@ impl DevRpcServerImpl {
         let signed_funding_tx = ckb_jsonrpc_types::Transaction::from(signed_tx.data());
 
         Ok(SignExternalFundingTxResult { signed_funding_tx })
+    }
+
+    pub async fn set_fiber_message_intercept(
+        &self,
+        params: SetFiberMessageInterceptParams,
+    ) -> Result<(), ErrorObjectOwned> {
+        let intercept = FiberMessageIntercept {
+            channel_id: params.channel_id.into(),
+            suppress_outbound_revoke_and_ack: params.suppress_outbound_revoke_and_ack,
+            capture_inbound: params.capture_inbound,
+            inbound_capture_kinds: params.inbound_capture_kinds.clone(),
+            inbound_drop_kinds: params.inbound_drop_kinds.clone(),
+            outbound_drop_kinds: params.outbound_drop_kinds.clone(),
+            outbound_hold_kinds: params.outbound_hold_kinds.clone(),
+        };
+        let message = |rpc_reply| {
+            NetworkActorMessage::new_command(FiberActorCommand::SetFiberMessageIntercept(
+                intercept, rpc_reply,
+            ))
+        };
+        handle_actor_call!(self.network_actor, message, params)
+    }
+
+    pub async fn take_captured_fiber_messages(
+        &self,
+    ) -> Result<TakeCapturedFiberMessagesResult, ErrorObjectOwned> {
+        let message = |rpc_reply| {
+            NetworkActorMessage::new_command(FiberActorCommand::TakeCapturedFiberMessages(
+                rpc_reply,
+            ))
+        };
+        match call!(self.network_actor, message) {
+            Ok(captured) => Ok(TakeCapturedFiberMessagesResult {
+                messages: captured
+                    .into_iter()
+                    .map(captured_fiber_message_from)
+                    .collect(),
+            }),
+            Err(e) => Err(rpc_error(e.to_string())),
+        }
+    }
+
+    pub async fn deliver_captured_fiber_messages(
+        &self,
+        params: DeliverCapturedFiberMessagesParams,
+    ) -> Result<DeliverCapturedFiberMessagesResult, ErrorObjectOwned> {
+        let command = DeliverCapturedFiberMessagesCommand {
+            count: params.count,
+            kinds: params.kinds,
+        };
+        let message = |rpc_reply| {
+            NetworkActorMessage::new_command(FiberActorCommand::DeliverCapturedFiberMessages(
+                command, rpc_reply,
+            ))
+        };
+        match call!(self.network_actor, message) {
+            Ok(Ok(messages)) => Ok(DeliverCapturedFiberMessagesResult {
+                delivered: messages.len() as u64,
+                messages: messages
+                    .into_iter()
+                    .map(captured_fiber_message_from)
+                    .collect(),
+            }),
+            Ok(Err(e)) => Err(rpc_error(e)),
+            Err(e) => Err(rpc_error(e.to_string())),
+        }
+    }
+
+    pub async fn take_held_outbound_fiber_messages(
+        &self,
+    ) -> Result<TakeCapturedFiberMessagesResult, ErrorObjectOwned> {
+        let message = |rpc_reply| {
+            NetworkActorMessage::new_command(FiberActorCommand::TakeHeldOutboundFiberMessages(
+                rpc_reply,
+            ))
+        };
+        match call!(self.network_actor, message) {
+            Ok(held) => Ok(TakeCapturedFiberMessagesResult {
+                messages: held
+                    .into_iter()
+                    .map(|message| {
+                        captured_fiber_message_from(CapturedInboundFiberMessage {
+                            peer: message.target,
+                            message: message.message,
+                        })
+                    })
+                    .collect(),
+            }),
+            Err(e) => Err(rpc_error(e.to_string())),
+        }
+    }
+
+    pub async fn release_held_outbound_fiber_messages(
+        &self,
+        params: ReleaseHeldOutboundFiberMessagesParams,
+    ) -> Result<ReleaseHeldOutboundFiberMessagesResult, ErrorObjectOwned> {
+        let command = ReleaseHeldOutboundFiberMessagesCommand {
+            count: params.count,
+            kinds: params.kinds,
+        };
+        let message = |rpc_reply| {
+            NetworkActorMessage::new_command(FiberActorCommand::ReleaseHeldOutboundFiberMessages(
+                command, rpc_reply,
+            ))
+        };
+        match call!(self.network_actor, message) {
+            Ok(Ok(released)) => Ok(ReleaseHeldOutboundFiberMessagesResult { released }),
+            Ok(Err(e)) => Err(rpc_error(e)),
+            Err(e) => Err(rpc_error(e.to_string())),
+        }
+    }
+
+    pub async fn send_raw_channel_message(
+        &self,
+        params: SendRawChannelMessageParams,
+    ) -> Result<SendRawChannelMessageResult, ErrorObjectOwned> {
+        let kind = match params.kind {
+            fiber_json_types::RawChannelMessageKind::TxUpdate => RawChannelMessageKind::TxUpdate,
+            fiber_json_types::RawChannelMessageKind::TxAbort => RawChannelMessageKind::TxAbort,
+            fiber_json_types::RawChannelMessageKind::AddTlc => RawChannelMessageKind::AddTlc,
+            fiber_json_types::RawChannelMessageKind::RemoveTlc => RawChannelMessageKind::RemoveTlc,
+        };
+        let abort_message = params.abort_message.as_deref().map(|value| {
+            if let Some(hex_str) = value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))
+            {
+                hex::decode(hex_str).unwrap_or_else(|_| value.as_bytes().to_vec())
+            } else {
+                value.as_bytes().to_vec()
+            }
+        });
+        let command = SendRawChannelMessageCommand {
+            channel_id: params.channel_id.into(),
+            kind,
+            tx: params.tx.map(Into::into),
+            abort_message,
+            amount: params.amount,
+            payment_hash: params.payment_hash.map(Into::into),
+            expiry: params.expiry,
+            tlc_id: params.tlc_id,
+            remove_fail_error_code: params.remove_fail_error_code,
+        };
+        let message = |rpc_reply| {
+            NetworkActorMessage::new_command(FiberActorCommand::SendRawChannelMessage(
+                command, rpc_reply,
+            ))
+        };
+        match call!(self.network_actor, message) {
+            Ok(Ok(result)) => Ok(SendRawChannelMessageResult {
+                funding_tx_partial_signature: result
+                    .funding_tx_partial_signature
+                    .map(|s| hex_0x(&s.serialize())),
+                next_commitment_nonce: result
+                    .next_commitment_nonce
+                    .as_ref()
+                    .map(|n| hex_0x(&n.to_bytes())),
+            }),
+            Ok(Err(e)) => Err(rpc_error(e)),
+            Err(e) => Err(rpc_error(e.to_string())),
+        }
+    }
+}
+
+fn hex_0x(bytes: &[u8]) -> String {
+    format!("0x{}", hex::encode(bytes))
+}
+
+fn captured_fiber_message_from(captured: CapturedInboundFiberMessage) -> CapturedFiberMessage {
+    let kind;
+    let mut tx = None;
+    let mut abort_message = None;
+    let mut funding_tx_partial_signature = None;
+    let mut closing_partial_signature = None;
+    let mut next_commitment_nonce = None;
+    let mut close_script = None;
+    let mut fee_rate = None;
+    let mut tlc_id = None;
+    let mut payment_hash = None;
+    let mut local_commitment_number = None;
+    let mut remote_commitment_number = None;
+    let channel_id = match &captured.message {
+        FiberMessage::ChannelNormalOperation(message) => {
+            Some(JsonHash256(message.get_channel_id().into()))
+        }
+        FiberMessage::ChannelInitializationV2(open) => Some(JsonHash256(open.channel_id.into())),
+        _ => None,
+    };
+    match &captured.message {
+        FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxUpdate(update)) => {
+            kind = "TxUpdate".to_string();
+            tx = Some(ckb_jsonrpc_types::Transaction::from(update.tx.clone()));
+        }
+        FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxAbort(abort)) => {
+            kind = "TxAbort".to_string();
+            abort_message = Some(String::from_utf8_lossy(&abort.message).into_owned());
+        }
+        FiberMessage::ChannelNormalOperation(FiberChannelMessage::CommitmentSignedV2(cs)) => {
+            kind = "CommitmentSignedV2".to_string();
+            funding_tx_partial_signature =
+                Some(hex_0x(&cs.funding_tx_partial_signature.serialize()));
+            next_commitment_nonce = Some(hex_0x(&cs.funding_nonce.to_bytes()));
+        }
+        FiberMessage::ChannelNormalOperation(FiberChannelMessage::ClosingSignedV2(cs)) => {
+            kind = "ClosingSignedV2".to_string();
+            closing_partial_signature = Some(hex_0x(&cs.partial_signature.serialize()));
+        }
+        FiberMessage::ChannelNormalOperation(FiberChannelMessage::ShutdownV2(shutdown)) => {
+            kind = "ShutdownV2".to_string();
+            close_script = Some(shutdown.close_script.clone().into());
+            fee_rate = Some(shutdown.fee_rate);
+        }
+        FiberMessage::ChannelNormalOperation(FiberChannelMessage::AddTlc(add)) => {
+            kind = "AddTlc".to_string();
+            tlc_id = Some(add.tlc_id);
+            payment_hash = Some(JsonHash256(add.payment_hash.into()));
+        }
+        FiberMessage::ChannelNormalOperation(FiberChannelMessage::RemoveTlc(remove)) => {
+            kind = "RemoveTlc".to_string();
+            tlc_id = Some(remove.tlc_id);
+        }
+        FiberMessage::ChannelNormalOperation(FiberChannelMessage::ReestablishChannelV2(reest)) => {
+            kind = "ReestablishChannelV2".to_string();
+            local_commitment_number = Some(reest.next_commitment_number);
+            remote_commitment_number = Some(reest.next_ack_number);
+        }
+        FiberMessage::ChannelNormalOperation(other) => {
+            kind = other.to_string();
+        }
+        FiberMessage::ChannelInitializationV2(_) => {
+            kind = "OpenChannelV2".to_string();
+        }
+        FiberMessage::Init(_) => {
+            kind = "Init".to_string();
+        }
+    }
+    CapturedFiberMessage {
+        peer_pubkey: captured.peer.into(),
+        channel_id,
+        kind,
+        payload: hex_0x(captured.message.clone().to_molecule_bytes().as_ref()),
+        tx,
+        abort_message,
+        funding_tx_partial_signature,
+        closing_partial_signature,
+        next_commitment_nonce,
+        close_script,
+        fee_rate,
+        tlc_id,
+        payment_hash,
+        local_commitment_number,
+        remote_commitment_number,
     }
 }
