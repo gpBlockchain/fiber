@@ -248,7 +248,8 @@ async fn tenant_watch_channel_and_preimage_quotas_enforced_and_host_exempt() {
         CreatePreimageParams {
             payment_hash: payment_hash.into(),
             preimage: preimage.into(),
-        }
+            force: false,
+}
     };
 
     let p1 = preimage_params(21);
@@ -886,7 +887,8 @@ async fn standalone_watchtower_client_bypasses_lsp_tenant_quotas() {
                 CreatePreimageParams {
                     payment_hash: payment_hash.into(),
                     preimage: preimage.into(),
-                },
+                    force: false,
+},
             )
             .await
             .unwrap_or_else(|err| panic!("standalone preimage #{i} must succeed: {err}"));

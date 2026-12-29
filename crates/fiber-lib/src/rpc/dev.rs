@@ -14,7 +14,7 @@ use crate::rpc::utils::rpc_error;
 use ckb_sdk::util::blake160;
 use ckb_types::core::TransactionView;
 use ckb_types::prelude::{Entity, Unpack};
-use fiber_json_types::serde_utils::Hash256 as JsonHash256;
+use fiber_json_types::serde_utils::{Hash256 as JsonHash256, U64Hex};
 use fiber_types::{
     AddTlcCommand, Hash256, HashAlgorithm, RemoveTlcFulfill, TlcErr, TlcErrPacket, TlcErrorCode,
     NO_SHARED_SECRET,
@@ -25,6 +25,8 @@ use jsonrpsee::types::ErrorObjectOwned;
 #[cfg(not(target_arch = "wasm32"))]
 use jsonrpsee::Extensions;
 use musig2::BinaryEncoding;
+use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
 
 use ractor::call;
 use std::str::FromStr;
@@ -48,6 +50,32 @@ pub use fiber_json_types::{
     TakeCapturedFiberMessagesResult,
 };
 
+
+/// Parameters for listing cached signed commitment transactions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListCommitmentTransactionsParams {
+    /// Channel ID whose cached transactions should be returned.
+    pub channel_id: JsonHash256,
+}
+
+/// Metadata identifying a cached transaction accepted from the peer.
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitmentTransactionMetadata {
+    /// Commitment number accepted by `submit_commitment_transaction`.
+    #[serde_as(as = "U64Hex")]
+    pub commitment_number: u64,
+    /// Hash of the exact cached transaction used by `submit_commitment_transaction`.
+    pub tx_hash: JsonHash256,
+}
+
+/// A snapshot of this process's cached signed commitments for one channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListCommitmentTransactionsResult {
+    /// Cached transactions, ordered by ascending commitment number.
+    pub transactions: Vec<CommitmentTransactionMetadata>,
+}
+
 /// RPC module for development purposes, this module is not intended to be used in production.
 /// This module will be disabled in release build.
 #[cfg(not(target_arch = "wasm32"))]
@@ -69,6 +97,12 @@ trait DevRpc {
     async fn remove_tlc(&self, params: RemoveTlcParams) -> Result<(), ErrorObjectOwned>;
 
     /// Submit a commitment transaction to the chain
+    #[method(name = "list_commitment_transactions")]
+    async fn list_commitment_transactions(
+        &self,
+        params: ListCommitmentTransactionsParams,
+    ) -> Result<ListCommitmentTransactionsResult, ErrorObjectOwned>;
+
     #[method(name = "submit_commitment_transaction")]
     async fn submit_commitment_transaction(
         &self,
@@ -200,6 +234,13 @@ impl DevRpcServer for DevRpcServerImpl {
     }
 
     /// Submit a commitment transaction to the chain
+    async fn list_commitment_transactions(
+        &self,
+        params: ListCommitmentTransactionsParams,
+    ) -> Result<ListCommitmentTransactionsResult, ErrorObjectOwned> {
+        self.list_commitment_transactions(params).await
+    }
+
     async fn submit_commitment_transaction(
         &self,
         params: SubmitCommitmentTransactionParams,
@@ -357,6 +398,20 @@ impl DevRpcServerImpl {
         };
 
         handle_actor_call!(self.network_actor, message, params)
+    }
+
+    /// Read the cached commitment metadata without altering channel or chain state.
+    pub async fn list_commitment_transactions(
+        &self,
+        params: ListCommitmentTransactionsParams,
+    ) -> Result<ListCommitmentTransactionsResult, ErrorObjectOwned> {
+        let commitment_txs = self.commitment_txs.read().await;
+        Ok(ListCommitmentTransactionsResult {
+            transactions: commitment_transaction_metadata(
+                &commitment_txs,
+                params.channel_id.into(),
+            ),
+        })
     }
 
     pub async fn submit_commitment_transaction(
@@ -685,6 +740,9 @@ impl DevRpcServerImpl {
         params: SendRawChannelMessageParams,
     ) -> Result<SendRawChannelMessageResult, ErrorObjectOwned> {
         let kind = match params.kind {
+            fiber_json_types::RawChannelMessageKind::CommitmentSigned => {
+                RawChannelMessageKind::CommitmentSigned
+            }
             fiber_json_types::RawChannelMessageKind::TxUpdate => RawChannelMessageKind::TxUpdate,
             fiber_json_types::RawChannelMessageKind::TxAbort => RawChannelMessageKind::TxAbort,
             fiber_json_types::RawChannelMessageKind::AddTlc => RawChannelMessageKind::AddTlc,
@@ -821,4 +879,80 @@ fn captured_fiber_message_from(captured: CapturedInboundFiberMessage) -> Capture
         local_commitment_number,
         remote_commitment_number,
     }
+}
+
+/// Attack fixture: seed the process-local commitment cache from persisted channel
+/// states. A node restarted in place otherwise loses the peer-signed commitment
+/// it already holds, so `submit_commitment_transaction` could not publish it.
+pub async fn seed_commitment_txs_from_store<S: crate::fiber::channel::ChannelActorStateStore>(
+    store: &S,
+    commitment_txs: &RwLock<HashMap<(Hash256, u64), TransactionView>>,
+) -> usize {
+    use ckb_types::prelude::IntoTransactionView;
+    let mut seeded = 0usize;
+    for (_peer, channel_id, _state) in store.get_channel_states(None) {
+        let Some(state) = store.get_channel_actor_state(&channel_id) else {
+            continue;
+        };
+        let Some(tx) = state.latest_commitment_transaction() else {
+            continue;
+        };
+        let tx = tx.into_view();
+        let Some(output) = tx.outputs().get(0) else {
+            continue;
+        };
+        let lock_args = output.lock().args().raw_data();
+        if lock_args.len() < 36 {
+            continue;
+        }
+        let version = u64::from_be_bytes(
+            lock_args[28..36]
+                .try_into()
+                .expect("8-byte commitment number"),
+        );
+        match crate::ckb::contracts::get_cell_deps(
+            vec![crate::ckb::contracts::Contract::FundingLock],
+            &output.type_().to_opt(),
+        )
+        .await
+        {
+            Ok(cell_deps) => {
+                let tx = tx
+                    .as_advanced_builder()
+                    .set_cell_deps(cell_deps.into_iter().collect())
+                    .build();
+                commitment_txs
+                    .write()
+                    .await
+                    .entry((channel_id, version))
+                    .or_insert(tx);
+                seeded += 1;
+            }
+            Err(err) => {
+                tracing::error!(
+                    "Failed to get cell deps for persisted commitment tx: {}",
+                    err
+                );
+            }
+        }
+    }
+    seeded
+}
+
+fn commitment_transaction_metadata(
+    commitment_txs: &HashMap<(Hash256, u64), TransactionView>,
+    channel_id: Hash256,
+) -> Vec<CommitmentTransactionMetadata> {
+    let mut transactions: Vec<_> = commitment_txs
+        .iter()
+        .filter(|((cached_channel_id, _), _)| *cached_channel_id == channel_id)
+        .map(
+            |((_, commitment_number), tx)| CommitmentTransactionMetadata {
+                commitment_number: *commitment_number,
+                tx_hash: JsonHash256(tx.hash().as_slice().try_into().expect("Byte32 is 32 bytes")),
+            },
+        )
+        .collect();
+    transactions.sort_unstable_by_key(|tx| tx.commitment_number);
+    transactions
 }

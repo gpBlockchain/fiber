@@ -129,6 +129,7 @@ fn build_rules() -> HashMap<&'static str, AuthRule> {
     b.rule("check_channel_shutdown", r#"allow if write("dev");"#);
     b.rule("sign_external_funding_tx", r#"allow if write("dev");"#);
     b.rule("submit_commitment_transaction", r#"allow if write("dev");"#);
+    b.rule("list_commitment_transactions", r#"allow if write("dev");"#);
     b.rule("set_fiber_message_intercept", r#"allow if write("dev");"#);
     b.rule("take_captured_fiber_messages", r#"allow if write("dev");"#);
     b.rule(

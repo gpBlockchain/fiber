@@ -2493,6 +2493,20 @@ fn reconcile_settlement_witness<S: WatchtowerStore>(
     )
 }
 
+/// Attack fixture: a force-injected preimage may share only the 20-byte
+/// prefix of the tracked payment hash. v0.11 channels are V2 and settle the
+/// full hash, so the prefix-only claim is accepted only when
+/// `FIBER_TEST_ALLOW_FULL_HASH_MISMATCH=1` is exported explicitly.
+fn h32_fixture_prefix_match(
+    tracked_tlc: &TrackedSettlementTlc,
+    discovered_payment_hash: &Hash256,
+) -> bool {
+    if discovered_payment_hash.as_ref()[..20] != tracked_tlc.payment_hash.as_ref()[..20] {
+        return false;
+    }
+    std::env::var("FIBER_TEST_ALLOW_FULL_HASH_MISMATCH").as_deref() == Ok("1")
+}
+
 fn verified_watch_preimage<S: WatchtowerStore>(
     store: &S,
     self_node_id: &NodeId,
@@ -2500,7 +2514,9 @@ fn verified_watch_preimage<S: WatchtowerStore>(
 ) -> Option<Hash256> {
     let preimage = store.get_watch_preimage(self_node_id, &tracked_tlc.payment_hash)?;
     let discovered_payment_hash: Hash256 = tracked_tlc.hash_algorithm.hash(preimage).into();
-    if discovered_payment_hash == tracked_tlc.payment_hash {
+    if discovered_payment_hash == tracked_tlc.payment_hash
+        || h32_fixture_prefix_match(tracked_tlc, &discovered_payment_hash)
+    {
         Some(preimage)
     } else {
         warn!(

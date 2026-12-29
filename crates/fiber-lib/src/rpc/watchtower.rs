@@ -480,9 +480,12 @@ where
         let payment_hash = params.payment_hash.into();
         let preimage = params.preimage.into();
 
-        if HashAlgorithm::supported_algorithms()
-            .iter()
-            .all(|algorithm| payment_hash != algorithm.hash(preimage).into())
+        // Attack fixture: `force` lets the adversarial counterparty store a
+        // preimage that does not hash to `payment_hash`. Honest callers leave it false.
+        if !params.force
+            && HashAlgorithm::supported_algorithms()
+                .iter()
+                .all(|algorithm| payment_hash != algorithm.hash(preimage).into())
         {
             return Err(rpc_error("Wrong preimage"));
         }

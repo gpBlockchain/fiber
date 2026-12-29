@@ -1471,7 +1471,8 @@ async fn tenant_watchtower_writes_stay_in_the_tenant_namespace() {
             rpc_params![CreatePreimageParams {
                 payment_hash: payment_hash.into(),
                 preimage: wrong_preimage.into(),
-            }],
+                force: false,
+}],
         )
         .await
         .expect_err("a preimage that does not match its hash is rejected");
@@ -1483,7 +1484,8 @@ async fn tenant_watchtower_writes_stay_in_the_tenant_namespace() {
             rpc_params![CreatePreimageParams {
                 payment_hash: payment_hash.into(),
                 preimage: preimage.into(),
-            }],
+                force: false,
+}],
         )
         .await
         .expect("owner registers its preimage");
@@ -1495,7 +1497,8 @@ async fn tenant_watchtower_writes_stay_in_the_tenant_namespace() {
             rpc_params![CreatePreimageParams {
                 payment_hash: other_payment_hash.into(),
                 preimage: other_preimage.into(),
-            }],
+                force: false,
+}],
         )
         .await
         .expect("other tenant registers its own preimage");

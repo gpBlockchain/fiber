@@ -1340,6 +1340,7 @@ pub struct CapturedInboundFiberMessage {
 
 #[derive(Debug, Clone)]
 pub enum RawChannelMessageKind {
+    CommitmentSigned,
     TxUpdate,
     TxAbort,
     AddTlc,
@@ -8444,6 +8445,12 @@ where
             .ok_or_else(|| format!("channel {:?} not found", command.channel_id))?;
 
         let message = match command.kind {
+            RawChannelMessageKind::CommitmentSigned => {
+                return Err(
+                    "raw commitment_signed is V1-only; this channel uses Channel V2 session nonces"
+                        .to_string(),
+                );
+            }
             RawChannelMessageKind::TxUpdate => {
                 let tx = command
                     .tx

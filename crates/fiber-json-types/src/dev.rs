@@ -254,6 +254,9 @@ pub struct TakeCapturedFiberMessagesResult {
 #[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RawChannelMessageKind {
+    /// Build and send a `CommitmentSigned` from this node's channel state.
+    /// Channel V2 rejects this raw path; the RPC returns the V1-only error.
+    CommitmentSigned,
     /// Send a `TxUpdate` with an arbitrary CKB transaction payload
     TxUpdate,
     /// Send a `TxAbort`
